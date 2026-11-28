@@ -1297,6 +1297,14 @@ impl MacWindow {
                         let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
                         let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::NO];
                         add_mouse_tracking_area(tracking_view);
+
+                        // AppKit animates a new window onto the screen, and the app takes
+                        // no input until the animation ends, about 0.3 s after the window
+                        // first shows. Show it at once instead.
+                        let _: () = msg_send![
+                            native_window,
+                            setAnimationBehavior: NSWindowAnimationBehavior::None
+                        ];
                     }
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
