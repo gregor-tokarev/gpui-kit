@@ -70,7 +70,7 @@ use std::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod native_views;
@@ -666,6 +666,9 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
+    frame_demand: Arc<FrameDemand>,
+    /// When GPUI last asked for a frame on the `CVDisplayLink` fallback.
+    last_frame_request: Instant,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -907,18 +910,26 @@ impl MacWindowState {
                     self.renderer.set_display_link_attached(true);
                 }
             }
-            FrameSource::DisplayLink(frame_source) => {
+            FrameSource::DisplayLink(_) => {
                 let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
                 let Some(display_id) = display_id_for_screen(screen) else {
                     // AppKit can temporarily report no screen while displays are being reconfigured.
                     return;
                 };
-                let data = self.native_view.as_ptr() as *mut c_void;
-                frame_source
-                    .get_or_insert_with(|| WindowFrameSource::new(data, step))
-                    .start(display_id)
-                    .log_err();
+                if let Some(frame_source) = self.display_link_source() {
+                    frame_source.start(display_id).log_err();
+                }
             }
+        }
+    }
+
+    fn display_link_source(&mut self) -> Option<&mut WindowFrameSource> {
+        let data = self.native_view.as_ptr() as *mut c_void;
+        match &mut self.frame_source {
+            FrameSource::DisplayLink(source) => {
+                Some(source.get_or_insert_with(|| WindowFrameSource::new(data, step)))
+            }
+            FrameSource::Metal(_) => None,
         }
     }
 
@@ -1177,6 +1188,8 @@ impl MacWindow {
                     Some(metal_frames) => FrameSource::Metal(metal_frames.clone()),
                     None => FrameSource::DisplayLink(None),
                 },
+                frame_demand: Arc::default(),
+                last_frame_request: Instant::now(),
                 renderer,
                 request_frame_callback: None,
                 event_callback: None,
@@ -2232,18 +2245,39 @@ impl PlatformWindow for MacWindow {
     }
 
     // GPUI calls this without waking the frame waker when a window only needs
-    // a present, so a paused Metal link must resume here too.
+    // a present, so a paused link must resume here too.
     fn schedule_frame(&self) {
         if let Some(metal_frames) = &self.2 {
             metal_frames.wake();
+            return;
+        }
+        let mut lock = self.0.lock();
+        lock.frame_demand.requested.store(true, Ordering::Relaxed);
+        if lock.frame_demand.parked.load(Ordering::Relaxed)
+            && let Some(source) = lock.display_link_source()
+        {
+            source.requester().request();
         }
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let metal_frames = Rc::downgrade(self.2.as_ref()?);
+        if let Some(metal_frames) = self.2.as_ref() {
+            let metal_frames = Rc::downgrade(metal_frames);
+            return Some(Rc::new(move || {
+                if let Some(metal_frames) = metal_frames.upgrade() {
+                    metal_frames.wake();
+                }
+            }));
+        }
+
+        let mut lock = self.0.lock();
+        let frame_demand = lock.frame_demand.clone();
+        let requester = lock.display_link_source()?.requester();
         Some(Rc::new(move || {
-            if let Some(metal_frames) = metal_frames.upgrade() {
-                metal_frames.wake();
+            frame_demand.requested.store(true, Ordering::Relaxed);
+            // A running display link serves the request on its next step.
+            if frame_demand.parked.load(Ordering::Relaxed) {
+                requester.request();
             }
         }))
     }
@@ -3606,10 +3640,38 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
+/// Frame requests from GPUI on the `CVDisplayLink` fallback, shared with the
+/// waker it holds. A visible window's display link stops once the window has
+/// asked for no frame for a while, so an idle window stops waking the app on
+/// every display refresh. Asking again restarts the link.
+#[derive(Default)]
+struct FrameDemand {
+    /// Set when GPUI asks for a frame; each step takes it.
+    requested: AtomicBool,
+    /// Whether the display link is stopped until GPUI asks for a frame.
+    parked: AtomicBool,
+}
+
+/// How long a `CVDisplayLink` keeps running after the last frame request, so
+/// that steady input does not stop and restart it between events.
+const IDLE_BEFORE_PARKING: Duration = Duration::from_millis(100);
+
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+
+    if lock.frame_demand.requested.swap(false, Ordering::Relaxed) {
+        lock.last_frame_request = Instant::now();
+        if lock.frame_demand.parked.swap(false, Ordering::Relaxed) {
+            lock.start_display_link(&window_state);
+        }
+    } else if lock.frame_demand.parked.load(Ordering::Relaxed) {
+        // A step from a link that something else restarted, or one already
+        // queued when the link stopped.
+        lock.stop_display_link();
+        return;
+    }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
@@ -3626,7 +3688,16 @@ extern "C" fn step(view: *mut c_void) {
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+
+        if lock.frame_demand.requested.load(Ordering::Relaxed) {
+            lock.last_frame_request = Instant::now();
+        } else if lock.last_frame_request.elapsed() > IDLE_BEFORE_PARKING {
+            lock.stop_display_link();
+            lock.frame_demand.parked.store(true, Ordering::Relaxed);
+        }
+        drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
 }
