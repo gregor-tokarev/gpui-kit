@@ -388,6 +388,7 @@ impl InputBaseState<EditorMode> {
 
         let provider_responses =
             provider.completions(&self.text, new_offset, completion_context, window, cx);
+        let snapshot = (self.text.clone(), new_offset);
         self.extras.context_menu_task = cx.spawn_in(window, async move |editor, cx| {
             let mut completions: Vec<CompletionItem> = vec![];
             if let Some(provider_responses) = provider_responses.await.ok() {
@@ -409,8 +410,11 @@ impl InputBaseState<EditorMode> {
                         return;
                     }
 
-                    editor.extras.context_menu_content.completion.open = !completions.is_empty();
+                    let open = !completions.is_empty();
+                    editor.extras.context_menu_content.completion.open = open;
                     editor.extras.context_menu_content.completion.items = completions;
+                    editor.extras.context_menu_content.completion.snapshot =
+                        open.then_some(snapshot);
                     editor.extras.context_menu_content.completion.bump();
                     cx.notify();
                 })
@@ -422,6 +426,7 @@ impl InputBaseState<EditorMode> {
 
     pub(crate) fn hide_context_menu(&mut self, cx: &mut Context<Self>) {
         self.extras.context_menu_content.completion.open = false;
+        self.extras.context_menu_content.completion.snapshot = None;
         self.extras.context_menu_content.code_action.open = false;
         self.extras.context_menu_task = Task::ready(Ok(()));
         cx.notify();
@@ -438,6 +443,21 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let completion = &self.extras.context_menu_content.completion;
+        if crate::input::Enter::is_primary(&*action)
+            && completion.open
+            && !completion.snapshot.as_ref().is_some_and(|(text, offset)| {
+                *offset == self.cursor()
+                    && (ropey::extra::esoterica::ropes_are_instances(text, &self.text)
+                        || text == &self.text)
+            })
+        {
+            // Old suggestions remain visible during refresh, but Enter must
+            // never accept ranges produced for a different source or caret.
+            self.hide_context_menu(cx);
+            return false;
+        }
+
         let closes_overlay =
             crate::input::Enter::is_primary(&*action) || action.partial_eq(&crate::input::Escape);
         let kind = if self.extras.context_menu_content.completion.open {
